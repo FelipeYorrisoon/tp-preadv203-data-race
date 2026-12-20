@@ -1,0 +1,102 @@
+From 0a28c4af9f55ef40a3541f543c17318bfdf68d0e Mon Sep 17 00:00:00 2001
+From: Felipe Yorrison <Harrisoonn@proton.me>
+Date: Sun, 20 Dec 2026 18:30:32 -0300
+Subject: [PATCH] preadv203: fix data race on stop variable
+
+The stop variable is shared between multiple threads and the main
+test thread. It is accessed concurrently by nowait_reader(),
+writer_thread(), cache_dropper() and verify_preadv2().
+
+Previously, stop was declared as volatile int. However, volatile
+does not provide atomicity or synchronization between threads.
+Concurrent reads and writes to this variable therefore constitute
+a data race and result in undefined behavior under the C memory
+model.
+
+While reviewing the thread synchronization in preadv203, the
+unsynchronized accesses to stop were identified.
+
+Replace volatile int with tst_atomic_t and use
+tst_atomic_load() and tst_atomic_store() for all accesses to
+the shared variable.
+
+This ensures that concurrent accesses to stop use the atomic
+operations provided by the LTP framework.
+
+Signed-off-by: Felipe Yorrison <Harrisoonn@proton.me>
+---
+ testcases/kernel/syscalls/preadv2/preadv203.c | 18 +++++++++---------
+ 1 file changed, 9 insertions(+), 9 deletions(-)
+
+diff --git a/testcases/kernel/syscalls/preadv2/preadv203.c b/testcases/kernel/syscalls/preadv2/preadv203.c
+index 96f14ff32..cc4ec0432 100644
+--- a/testcases/kernel/syscalls/preadv2/preadv203.c
++++ b/testcases/kernel/syscalls/preadv2/preadv203.c
+@@ -54,7 +54,7 @@
+ 
+ static int fds[FILES];
+ 
+-static volatile int stop;
++static tst_atomic_t stop;
+ 
+ static void drop_caches(void)
+ {
+@@ -107,9 +107,9 @@ static void *nowait_reader(void *unused LTP_ATTRIBUTE_UNUSED)
+ 		{buf2, sizeof(buf2)},
+ 	};
+ 
+-	while (!stop) {
++	while (!tst_atomic_load(&stop)) {
+ 		if (eagain_cnt >= 100 && short_read_cnt >= 10)
+-			stop = 1;
++			tst_atomic_store(1, &stop);
+ 
+ 		/* Ensure short reads doesn't happen because of tripping on EOF */
+ 		off_t off = random() % ((CHUNKS - 2) * CHUNK_SZ);
+@@ -156,10 +156,10 @@ static void *writer_thread(void *unused)
+ 		{buf, sizeof(buf)},
+ 	};
+ 
+-	while (!stop) {
++	while (!tst_atomic_load(&stop)) {
+ 		int fd = fds[random() % FILES];
+ 
+-		for (j = 0; j < CHUNKS && !stop; j++) {
++		for (j = 0; j < CHUNKS && !tst_atomic_load(&stop); j++) {
+ 			memset(buf, '0' + j, sizeof(buf));
+ 
+ 			off_t off = CHUNK_SZ * j;
+@@ -186,7 +186,7 @@ static void *cache_dropper(void *unused)
+ {
+ 	unsigned int drop_cnt = 0;
+ 
+-	while (!stop) {
++	while (!tst_atomic_load(&stop)) {
+ 		drop_caches();
+ 		drop_cnt++;
+ 	}
+@@ -201,7 +201,7 @@ static void verify_preadv2(void)
+ 	pthread_t reader, dropper, writer;
+ 	void *eagains;
+ 
+-	stop = 0;
++	tst_atomic_store(0, &stop);
+ 
+ 	drop_caches();
+ 
+@@ -209,10 +209,10 @@ static void verify_preadv2(void)
+ 	SAFE_PTHREAD_CREATE(&reader, NULL, nowait_reader, NULL);
+ 	SAFE_PTHREAD_CREATE(&writer, NULL, writer_thread, NULL);
+ 
+-	while (!stop && tst_remaining_runtime())
++	while (!tst_atomic_load(&stop) && tst_remaining_runtime())
+ 		usleep(100000);
+ 
+-	stop = 1;
++	tst_atomic_store(1, &stop);
+ 
+ 	SAFE_PTHREAD_JOIN(reader, &eagains);
+ 	SAFE_PTHREAD_JOIN(dropper, NULL);
+-- 
+2.53.0
+
